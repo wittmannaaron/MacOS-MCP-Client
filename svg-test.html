@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>SVG Test für OllamaChat</title>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.0.7/dist/purify.min.js"></script>
+</head>
+<body>
+    <h2>SVG Test</h2>
+    
+    <div id="test-container"></div>
+    
+    <script>
+        // Test 1: Einfache SVG
+        const simpleSvg = `
+        <svg width="200" height="100" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="50" cy="50" r="40" fill="blue" />
+            <rect x="110" y="10" width="80" height="80" fill="red" />
+        </svg>`;
+        
+        // Test 2: Komplexere SVG mit Text
+        const complexSvg = `
+        <svg width="300" height="150" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+                <linearGradient id="grad1" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" style="stop-color:rgb(255,255,0);stop-opacity:1" />
+                    <stop offset="100%" style="stop-color:rgb(255,0,0);stop-opacity:1" />
+                </linearGradient>
+            </defs>
+            <ellipse cx="150" cy="75" rx="140" ry="60" fill="url(#grad1)" />
+            <text x="150" y="80" font-family="Arial" font-size="20" fill="white" text-anchor="middle">
+                SVG Test
+            </text>
+        </svg>`;
+        
+        // Test mit DOMPurify Sanitisierung
+        const container = document.getElementById('test-container');
+        
+        container.innerHTML = `
+            <h3>Test 1: Einfache SVG</h3>
+            ${DOMPurify.sanitize(simpleSvg)}
+            
+            <h3>Test 2: Komplexe SVG mit Gradient</h3>
+            ${DOMPurify.sanitize(complexSvg)}
+        `;
+        
+        console.log('SVG Test durchgeführt');
+        console.log('DOMPurify removed items:', DOMPurify.removed);
+    </script>
+</body>
+</html>
