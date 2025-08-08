@@ -97,26 +97,12 @@ class MCPServiceManager: ObservableObject {
         
         print("✅ Found \(connectedServers.count) connected MCP server(s): \(connectedServers.joined(separator: ", "))")
         
-        // Try to use Ollama MCP server first for generate functionality
-        if let ollamaClient = mcpClients["ollama"], connectionStatus["ollama"] == true {
-            do {
-                return try await callOllamaGenerate(client: ollamaClient, prompt: prompt, model: model)
-            } catch {
-                print("❌ Error calling Ollama MCP server: \(error) - falling back to direct Ollama")
-                // Return nil to trigger JavaScript fallback to direct Ollama
-                return nil
-            }
-        }
+        // MCP servers are used for tools only, not for chat generation
+        // Always return nil to let JavaScript handle direct Ollama communication for chat
         
-        // If no Ollama MCP server but other servers available
-        if !connectedServers.isEmpty {
-            print("✅ Other MCP servers connected: \(connectedServers.joined(separator: ", ")) - but no Ollama MCP, falling back to direct Ollama for chat")
-            // Return nil to trigger direct Ollama fallback for chat while keeping other MCP servers available
-            return nil
-        }
-        
-        // Final fallback
-        print("⚠️ No functional MCP integration - falling back to direct Ollama")
+        // MCP servers provide tools, not chat generation
+        // Return nil to let JavaScript use direct Ollama for chat
+        print("ℹ️ MCP servers available for tool calls, using direct Ollama for chat generation")
         return nil
     }
     
@@ -168,24 +154,8 @@ class MCPServiceManager: ObservableObject {
         return nil
     }
     
-    private func callOllamaGenerate(client: MCPClient, prompt: String, model: String) async throws -> String {
-        // Use MCP tool calling to interact with Ollama
-        let result = try await client.callTool(
-            name: "generate", 
-            arguments: [
-                "model": model,
-                "prompt": prompt,
-                "stream": false
-            ]
-        )
-        
-        // Parse the result and extract the response
-        if let content = result.content?.first?.text {
-            return content
-        } else {
-            throw MCPError.invalidResponse
-        }
-    }
+    // callOllamaGenerate removed - using direct Ollama communication for chat
+    // MCP servers are used only for tool calls, not for chat generation
     
     func disconnectAll() {
         for (serverName, client) in mcpClients {
@@ -218,14 +188,14 @@ class MCPConfigManager {
         }
         
         // Use absolute path to project directory as fallback
-        let projectConfigPath = "/Users/aaron/Projects/HTML-Client/claude_desktop_config.json"
+        let projectConfigPath = "/Users/aaron/Projects/MacOS-MCP-Client/.mcp.json"
         if FileManager.default.fileExists(atPath: projectConfigPath) {
             return projectConfigPath
         }
         
         // Final fallback to current directory
         let currentDirConfig = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("claude_desktop_config.json")
+            .appendingPathComponent(".mcp.json")
         return currentDirConfig.path
     }
     
@@ -257,12 +227,14 @@ class MCPConfigManager {
             let command = serverDict["command"] as? String ?? ""
             let args = serverDict["args"] as? [String] ?? []
             let enabled = serverDict["enabled"] as? Bool ?? true
+            let env = serverDict["env"] as? [String: String]
             
             let server = MCPServerConfig(
                 name: serverName,
                 command: command,
                 args: args,
-                enabled: enabled
+                enabled: enabled,
+                env: env
             )
             servers.append(server)
         }
@@ -282,7 +254,7 @@ class MCPClient: ObservableObject {
     private var messageHandlers: [String: (MCPMessage) -> Void] = [:]
     private var pendingRequests: [String: (Result<MCPMessage, Error>) -> Void] = [:]
     private var processMonitorTask: Task<Void, Never>?
-    private let debugMode = true
+    private let debugMode = false
     private var logFileHandle: FileHandle?
     private var messageBuffer = Data() // Buffer for incomplete messages
     
@@ -338,29 +310,41 @@ class MCPClient: ObservableObject {
         
         // Set environment variables to ensure proper PATH for Finder launch
         var environment = ProcessInfo.processInfo.environment
-        if let existingPath = environment["PATH"] {
-            // Add common Node.js paths that might be missing when launched from Finder
-            let nodePaths = [
-                "/usr/local/bin",
-                "/opt/homebrew/bin",
-                "/opt/homebrew/lib/node_modules/.bin",
-                "/usr/local/lib/node_modules/.bin",
-                NSHomeDirectory() + "/.npm-global/bin",
-                "/usr/bin",
-                "/bin"
-            ]
-            
-            let pathComponents = existingPath.components(separatedBy: ":")
-            let missingPaths = nodePaths.filter { !pathComponents.contains($0) }
-            
-            if !missingPaths.isEmpty {
-                environment["PATH"] = (missingPaths + pathComponents).joined(separator: ":")
-                debugLog("🔧 Enhanced PATH with missing paths: \(missingPaths.joined(separator: ", "))")
+        
+        // Merge server-specific environment variables if they exist
+        if let serverEnv = serverConfig.env {
+            for (key, value) in serverEnv {
+                environment[key] = value
+                debugLog("🔧 Set server environment variable: \(key)=\(value)")
             }
-        } else {
-            // Fallback if PATH is completely missing
-            environment["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
-            debugLog("🔧 Set fallback PATH")
+        }
+        
+        // Only enhance PATH if not already provided by server config
+        if serverConfig.env?["PATH"] == nil {
+            if let existingPath = environment["PATH"] {
+                // Add common Node.js paths that might be missing when launched from Finder
+                let nodePaths = [
+                    "/usr/local/bin",
+                    "/opt/homebrew/bin",
+                    "/opt/homebrew/lib/node_modules/.bin",
+                    "/usr/local/lib/node_modules/.bin",
+                    NSHomeDirectory() + "/.npm-global/bin",
+                    "/usr/bin",
+                    "/bin"
+                ]
+                
+                let pathComponents = existingPath.components(separatedBy: ":")
+                let missingPaths = nodePaths.filter { !pathComponents.contains($0) }
+                
+                if !missingPaths.isEmpty {
+                    environment["PATH"] = (missingPaths + pathComponents).joined(separator: ":")
+                    debugLog("🔧 Enhanced PATH with missing paths: \(missingPaths.joined(separator: ", "))")
+                }
+            } else {
+                // Fallback if PATH is completely missing
+                environment["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+                debugLog("🔧 Set fallback PATH")
+            }
         }
         
         process?.environment = environment
@@ -400,11 +384,11 @@ class MCPClient: ObservableObject {
             startProcessMonitoring()
             
             // Give process a moment to start up
-            try await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
+            try await Task.sleep(nanoseconds: 1_000_000_000) // 1 second
             
             // Send initialization with timeout
             debugLog("🤝 Starting MCP handshake...")
-            try await withTimeout(seconds: 10) {
+            try await withTimeout(seconds: 30) {
                 try await self.initialize()
             }
             

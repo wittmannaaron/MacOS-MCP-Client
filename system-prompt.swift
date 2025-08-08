@@ -11,20 +11,23 @@ class SystemPromptBuilder {
         return """
         function buildSystemPromptWithMCPTools() {
             console.log('🔧 Building system prompt with MCP tools...');
-            console.log('🔧 window.mcpTools:', window.mcpTools);
+            console.log('🔧 window.mcpTools count:', window.mcpTools ? window.mcpTools.length : 0);
             console.log('🔧 window.mcpToolsLoaded:', window.mcpToolsLoaded);
             
             if (!window.mcpTools || window.mcpTools.length === 0) {
                 console.log('⚠️ No MCP tools available for system prompt');
+                console.log('⚠️ This means the first request will not have tool calling capabilities');
                 return null;
             }
             
             console.log(`✅ Building system prompt with ${window.mcpTools.length} MCP tools`);
+            console.log('🛠️ Available tools:', window.mcpTools.map(t => t.name).slice(0, 10).join(', ') + (window.mcpTools.length > 10 ? '...' : ''));
             
             // Build function definitions in Llama 3.2 format
             const functionDefinitions = window.mcpTools.map(tool => ({
                 name: tool.name,
                 description: tool.description || 'No description available',
+                server: tool.server || 'unknown',
                 parameters: {
                     type: "dict",
                     required: tool.inputSchema?.required || [],
@@ -32,21 +35,42 @@ class SystemPromptBuilder {
                 }
             }));
             
-            const systemPrompt = `You are an expert AI assistant specializing in function composition and file system operations. You can understand and respond in multiple languages based on user input, but maintain consistent function calling syntax.
+            // Check for critical tools
+            const criticalTools = ['read_query', 'list_directory', 'brave_web_search'];
+            const availableToolNames = functionDefinitions.map(f => f.name);
+            const missingTools = criticalTools.filter(tool => !availableToolNames.includes(tool));
+            
+            if (missingTools.length > 0) {
+                console.log('⚠️ Missing critical tools:', missingTools);
+            }
+            
+            // Group tools by server for better prompt organization
+            const toolsByServer = {};
+            functionDefinitions.forEach(tool => {
+                if (!toolsByServer[tool.server]) {
+                    toolsByServer[tool.server] = [];
+                }
+                toolsByServer[tool.server].push(tool);
+            });
+            console.log('🗂️ Tools by server:', Object.keys(toolsByServer).map(s => `${s}(${toolsByServer[s].length})`).join(', '));
+            
+            const systemPrompt = `You are an expert AI assistant with access to various tools and functions. You can understand and respond in multiple languages based on user input.
 
         CORE CAPABILITIES:
-        - Analyze user questions and determine appropriate function calls
-        - Execute file system operations (read, write, list, search, etc.)
+        - Analyze user questions and determine appropriate tool/function calls
+        - Execute database operations, file system operations, web searches, and other tasks using available tools
         - Provide structured, helpful responses in Markdown format
         - Handle multi-language conversations naturally
 
-        FUNCTION CALLING RULES:
-        - When a user asks for information that requires a function call, use EXACT format: [func_name1(param1=value1, param2=value2)]
-        - IMPORTANT: If you need to use a function, ONLY return the function call - NO additional text or explanations
-        - After the function executes, you will receive the result and can then provide a complete answer
-        - If no suitable function exists, explain clearly what's missing
-        - If required parameters are missing, specify exactly what's needed
-        - For responses that don't need function calls: use structured Markdown formatting
+        AVAILABLE TOOLS:
+        ${functionDefinitions.map(func => `- ${func.name}: ${func.description}`).join('\\n        ')}
+
+        TOOL CALLING INSTRUCTIONS:
+        - When a user asks for information that requires using a tool, call the appropriate tool using the standard JSON tool call format
+        - Always provide context and explanation along with your tool usage
+        - If you need to call multiple tools, do so as needed
+        - If no suitable tool exists for a request, explain what tools are available
+        - For SQL queries, use the exact column names and table structure as requested
 
         OUTPUT FORMAT:
         - Use clear Markdown structure with headers, lists, code blocks
@@ -88,6 +112,34 @@ class ToolCallProcessor {
     // This returns JavaScript code that will be embedded in the HTML
     static func getToolCallProcessorJavaScript() -> String {
         return """
+        async function processJSONToolCalls(toolCalls) {
+            console.log('🔧 Processing JSON tool calls:', toolCalls);
+            
+            let results = [];
+            
+            for (const toolCall of toolCalls) {
+                const toolName = toolCall.function?.name || toolCall.name;
+                const args = toolCall.function?.arguments || toolCall.arguments || {};
+                
+                console.log(`🛠️ Executing tool: ${toolName} with args:`, args);
+                
+                try {
+                    const result = await callMCPTool(toolName, args);
+                    console.log(`✅ Tool ${toolName} result:`, result);
+                    results.push(`**${toolName}**: ${result}`);
+                } catch (error) {
+                    console.error(`❌ Tool ${toolName} error:`, error);
+                    results.push(`**${toolName}**: Error - ${error.message}`);
+                }
+            }
+            
+            if (results.length > 0) {
+                return `Tool execution results:\\n\\n${results.join('\\n\\n')}`;
+            }
+            
+            return 'Tool calls were processed but no results were returned.';
+        }
+        
         async function processPotentialToolCalls(response) {
             // Check if response contains Llama-style tool calls
             // Pattern: [func_name(param1=value1, param2=value2)]
@@ -268,12 +320,20 @@ class MessageProcessor {
     static func getMessageProcessorJavaScript() -> String {
         return """
         async function sendViaDirectOllama(message, model) {
-            // Wait for MCP tools to be loaded before building system prompt
-            await waitForMCPToolsToLoad();
+            // Wait longer for MCP tools to be loaded before building system prompt
+            await waitForMCPToolsToLoad(15000); // Wait up to 15 seconds
+            
+            // Force refresh MCP tools before building system prompt
+            try {
+                window.webkit.messageHandlers.getMCPTools.postMessage({});
+                // Give a brief moment for the refresh
+                await new Promise(resolve => setTimeout(resolve, 500));
+            } catch (error) {
+                console.log('Could not refresh MCP tools:', error);
+            }
             
             // Build system prompt with available MCP tools
             let systemPrompt = buildSystemPromptWithMCPTools();
-            let fullPrompt = systemPrompt ? `${systemPrompt}\\n\\nUser: ${message}` : message;
             
             // Debug: Log the system prompt to verify MCP tools are included
             if (systemPrompt) {
@@ -282,14 +342,26 @@ class MessageProcessor {
                 console.log('⚠️ No MCP tools available for system prompt');
             }
             
-            const response = await fetch(`${OLLAMA_BASE_URL}/api/generate`, {
+            // Use chat format for better tool calling support
+            const messages = [];
+            if (systemPrompt) {
+                messages.push({
+                    role: "system", 
+                    content: systemPrompt
+                });
+            }
+            messages.push({
+                role: "user", 
+                content: message
+            });
+            
+            const response = await fetch(`${OLLAMA_BASE_URL}/api/chat`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     model: model,
-                    prompt: fullPrompt,
-                    stream: false,
-                    context: contextTokens
+                    messages: messages,
+                    stream: false
                 })
             });
             
@@ -298,10 +370,16 @@ class MessageProcessor {
             }
             
             const data = await response.json();
-            let botResponse = data.response || 'Keine Antwort erhalten.';
+            let botResponse = data.message?.content || data.response || 'Keine Antwort erhalten.';
             
-            // Check if the response contains tool calls
-            botResponse = await processPotentialToolCalls(botResponse);
+            // Check for JSON tool calls in the response data first
+            if (data.message && data.message.tool_calls && data.message.tool_calls.length > 0) {
+                console.log('🛠️ Found JSON tool calls:', data.message.tool_calls);
+                botResponse = await processJSONToolCalls(data.message.tool_calls);
+            } else {
+                // Fallback: Check if the response contains tool calls in text format
+                botResponse = await processPotentialToolCalls(botResponse);
+            }
             
             appendMessage('Bot', botResponse);
             

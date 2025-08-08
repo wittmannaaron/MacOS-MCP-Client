@@ -284,9 +284,10 @@ struct MCPServerConfig: Codable, Identifiable {
     var args: [String]
     var enabled: Bool = true
     var capabilities: [String] = ["text"]
+    var env: [String: String]? = nil
     
     enum CodingKeys: String, CodingKey {
-        case name, command, args, enabled, capabilities
+        case name, command, args, enabled, capabilities, env
     }
 }
 
